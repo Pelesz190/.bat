@@ -180,7 +180,12 @@ const DEFAULT_STATIC_PORT = MULTIPLAYER_MODE ? 80 : 8000;
 const DEFAULT_GAME_PORT = 8080;
 const DEFAULT_POLICY_PORT = 843;
 const DEFAULT_PUBLIC_HOST = MULTIPLAYER_MODE ? MULTIPLAYER_HOST : LOCAL_HOST;
-const DEFAULT_PUBLIC_BASE_URL = `http://${DEFAULT_PUBLIC_HOST}${DEFAULT_STATIC_PORT === 80 ? '' : `:${DEFAULT_STATIC_PORT}`}`;
+// Build the advertised URL from the port actually being served, not from the default
+// for this mode. Running the dev server in multiplayer mode keeps STATIC_PORT=8000
+// while DEFAULT_STATIC_PORT is 80, and using the default printed a port-less URL that
+// looked like the site was on :80.
+const EFFECTIVE_STATIC_PORT = parseNumberEnv('STATIC_PORT', DEFAULT_STATIC_PORT);
+const DEFAULT_PUBLIC_BASE_URL = `http://${DEFAULT_PUBLIC_HOST}${EFFECTIVE_STATIC_PORT === 80 ? '' : `:${EFFECTIVE_STATIC_PORT}`}`;
 const PUBLIC_BASE_URL = parseStringEnv(
     'PUBLIC_BASE_URL',
     parseStringEnv('BASE_URL', DEFAULT_PUBLIC_BASE_URL)
@@ -219,7 +224,7 @@ export const Config = {
     MULTIPLAYER_HOST,
     HOST: MULTIPLAYER_MODE ? MULTIPLAYER_HOST : LOCAL_HOST,
     BIND_HOST: MULTIPLAYER_MODE ? '0.0.0.0' : '127.0.0.1',
-    STATIC_PORT: parseNumberEnv('STATIC_PORT', DEFAULT_STATIC_PORT),
+    STATIC_PORT: EFFECTIVE_STATIC_PORT,
     PORTS: [parseNumberEnv('GAME_PORT', DEFAULT_GAME_PORT)],
     POLICY_PORT: parseNumberEnv('POLICY_PORT', DEFAULT_POLICY_PORT),
     ENABLE_POLICY_SERVER: parseBooleanEnv('ENABLE_POLICY_SERVER', MULTIPLAYER_MODE),

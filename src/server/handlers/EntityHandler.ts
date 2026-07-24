@@ -58,9 +58,39 @@ export class EntityHandler {
     private static readonly SERVER_AUTHORITY_HOSTILE_LEVELS = new Set<string>([
         'JC_Mini1Hard',
         'JC_Mini2',
+        'JC_Mini2Hard',
         'TutorialDungeon'
     ]);
-    private static readonly FIRST_SIGHT_SERVER_AUTHORITY_HOSTILE_LEVELS = new Set<string>();
+    // Levels where the SERVER draws the enemies: it sends every live canonical hostile
+    // itself, and the client is expected not to spawn its own room cues. This is what
+    // stops a joiner from seeing enemies the party already killed — the client can no
+    // longer invent them locally.
+    //
+    // OFF by default: LevelsJC.swf is unpatched, so the Flash client still draws the East
+    // Wing enemies from its own room cues. Turning this on without matching client-side
+    // cue suppression draws every live enemy TWICE — once by the client, once by the
+    // server — because `bridgeCanonicalVisibleServerAuthorityProxy` deliberately keeps the
+    // client's local copy alive (it only destroys proxies whose canonical is dead).
+    //
+    // A cue-suppression patch was tried and reverted on 2026-07-24: adding
+    // `EastWingSuppressClientCues()` to the four a_Room_JCMini2_0N classes (bHoldSpawn +
+    // bDoNotAutoSpawn + removeChild, from both the constructor and frame 1) suppressed only
+    // ~16 of the 34 cues. It is positional, not type-based — the same enemy type was
+    // suppressed at one placement and spawned at another — so the display-list walk is
+    // reaching the room's children too late or too narrowly. Solve that before re-enabling.
+    private static readonly ENABLE_EAST_WING_SERVER_DRAWN_ENEMIES =
+        process.env.EAST_WING_SERVER_DRAWN_ENEMIES === '1';
+    private static readonly FIRST_SIGHT_SERVER_AUTHORITY_HOSTILE_LEVELS =
+        EntityHandler.ENABLE_EAST_WING_SERVER_DRAWN_ENEMIES
+            ? new Set<string>(['JC_Mini2', 'JC_Mini2Hard'])
+            : new Set<string>();
+    // Levels where the canonical spawn table is the ONLY source of hostiles. A
+    // client-spawned enemy that matches nothing in it is rejected instead of being
+    // registered, so it cannot become a per-client entity that only its owner sees.
+    private static readonly STRICT_CANONICAL_HOSTILE_LEVELS = new Set<string>([
+        'JC_Mini2',
+        'JC_Mini2Hard'
+    ]);
     private static readonly CANONICAL_VISIBLE_PROXY_MATCH_MAX_DISTANCE_SQ = 400 * 400;
     static readonly SERVER_AUTHORITY_ENTITY_LEVEL = 50;
     private static readonly HOSTILE_BASE_HITPOINTS = [
@@ -107,6 +137,19 @@ export class EntityHandler {
 
     static usesServerAuthorityHostiles(levelName: string | null | undefined): boolean {
         return EntityHandler.SERVER_AUTHORITY_HOSTILE_LEVELS.has(LevelConfig.normalizeLevelName(levelName));
+    }
+
+    /**
+     * True when a client-spawned hostile that matches no canonical entity must be
+     * destroyed rather than accepted. Without this, anything the client invents —
+     * an entity carried over from a previous level, a client-side summon, a proxy
+     * that drifted out of match range — is registered as a `clientSpawned` hostile
+     * owned by that one session, so each player ends up fighting their own copies.
+     */
+    static rejectsUnmatchedClientHostiles(levelName: string | null | undefined): boolean {
+        return EntityHandler.STRICT_CANONICAL_HOSTILE_LEVELS.has(
+            LevelConfig.normalizeLevelName(getScopeLevelName(String(levelName ?? '')))
+        );
     }
 
     static usesCanonicalVisibleServerAuthorityHostiles(levelName: string | null | undefined): boolean {
@@ -392,8 +435,15 @@ export class EntityHandler {
         EntityHandler.serverAuthoritySeededScopes.add(levelScope);
     }
 
+    /**
+     * Guards the destructive fresh-run resets, so it must never rely on
+     * `sessionsByLevelScope`: that index is refreshed lazily and has been observed
+     * dropping a live player mid-run. A false negative here wipes a run that someone is
+     * still playing and respawns every enemy, so this scans live sessions instead. It
+     * only runs on level entry, not per frame.
+     */
     private static hasOtherActiveSessionInScope(client: Client, levelScope: string): boolean {
-        for (const session of GlobalState.getSessionsInLevelScope(levelScope)) {
+        for (const session of GlobalState.sessionsByToken.values()) {
             if (
                 session !== client &&
                 session.playerSpawned &&
@@ -479,11 +529,47 @@ export class EntityHandler {
         }
 
         if (moved > 0) {
+            console.log(
+                `[PartyScope] moved ${moved} owned entities for ${client.character?.name ?? '?'} ` +
+                `${oldScope} -> ${newScope}`
+            );
         }
     }
 
     private static emitJcMini1PartyScopeSnapshot(client: Client, levelName: string, reason: string): void {
-        if (!EntityHandler.usesServerAuthorityHostiles(levelName) || getPartyIdForClient(client) <= 0) {
+        if (!EntityHandler.usesServerAuthorityHostiles(levelName)) {
+            return;
+        }
+
+        // A player with no server-side party can never adopt anyone's dungeon instance,
+        // so they always open a private run with their own enemies. That is correct
+        // behaviour, but it is indistinguishable from a bug at the client, so say it out
+        // loud whenever somebody else is already standing in this dungeon. Reported as
+        // "the second player spawns their own enemies" more than once — and because every
+        // other diagnostic here is gated on being in a party, this case used to log
+        // nothing at all.
+        if (getPartyIdForClient(client) <= 0) {
+            const selfScope = getClientLevelScope(client);
+            const others: string[] = [];
+            for (const session of GlobalState.sessionsByToken.values()) {
+                if (
+                    session === client ||
+                    !session.character ||
+                    !session.playerSpawned ||
+                    LevelConfig.normalizeLevelName(session.currentLevel) !== levelName
+                ) {
+                    continue;
+                }
+                others.push(`${session.character.name}@${getClientLevelScope(session)}`);
+            }
+            if (others.length > 0) {
+                console.warn(
+                    `[PartyScope][NO-PARTY] ${client.character?.name ?? '?'} reason=${reason} entered ${levelName} ` +
+                    `on ${selfScope} with NO server-side party, while already inside: ${others.join(', ')}. ` +
+                    'Without a party there is no anchor to adopt, so this player gets a private run ' +
+                    'with its own enemies. Check that the party invite was actually accepted.'
+                );
+            }
             return;
         }
 
@@ -507,6 +593,69 @@ export class EntityHandler {
                     .filter((entity: any) => Number(entity?.team ?? 0) === EntityTeam.ENEMY && Number(entity?.canonicalEntityId ?? 0) > 0)
                     .length
             });
+        }
+
+        // This snapshot used to be collected and then thrown away, which is why a party
+        // silently splitting across two dungeon instances left no trace at all. Always
+        // report the anomaly — a party mate standing in the same level on a *different*
+        // instance id means each of them gets their own copy of every enemy. Set
+        // DUNGEON_SCOPE_DIAG=1 for the full per-entry dump.
+        const selfScope = getClientLevelScope(client);
+        const splitMembers = partyMembers.filter(
+            (member) =>
+                member.token !== client.token &&
+                LevelConfig.normalizeLevelName(member.level) === levelName &&
+                member.scope !== selfScope
+        );
+        if (splitMembers.length > 0) {
+            console.warn(
+                `[PartyScope][SPLIT] ${client.character?.name ?? '?'} reason=${reason} level=${levelName} ` +
+                `scope=${selfScope} is separate from ${splitMembers.length} party mate(s) in the same level: ` +
+                splitMembers.map((member) => `${member.name}@${member.scope}`).join(', ') +
+                ' — each side will spawn its own enemies.'
+            );
+        }
+        if (process.env.DUNGEON_SCOPE_DIAG === '1') {
+            console.log(
+                `[PartyScope] ${client.character?.name ?? '?'} reason=${reason} level=${levelName} ` +
+                `scope=${selfScope} members=${JSON.stringify(partyMembers)}`
+            );
+        }
+    }
+
+    /**
+     * Give a joiner the party's room progress instead of a blank slate.
+     *
+     * `handleEnterWorld` clears `startedRoomEvents`, and `shouldSkipDungeonRoomProgressSync`
+     * is true for every shared-progress dungeon (JC_Mini2 included), so a joiner used to
+     * arrive believing no room had ever been started. The server then treated their run as
+     * fresh: their own saved DungeonSnapshot recorded zero started rooms, and anything
+     * keyed on `getStartedRoomIdsForLevel` disagreed with the rest of the party.
+     *
+     * Only the server-side set is merged — deliberately no 0xA5 replay to the client. The
+     * comment in CharacterHandler's anchor block records that replaying room-event starts
+     * makes the Flash client throw before its level SWF has loaded.
+     */
+    private static adoptPartyRoomProgress(client: Client, anchor: Client, levelName: string): void {
+        const normalizedLevel = LevelConfig.normalizeLevelName(levelName) || levelName;
+        if (!normalizedLevel || !anchor?.startedRoomEvents || !client?.startedRoomEvents) {
+            return;
+        }
+
+        const prefix = `${normalizedLevel}:`;
+        const adopted: string[] = [];
+        for (const key of anchor.startedRoomEvents) {
+            if (key.startsWith(prefix) && !client.startedRoomEvents.has(key)) {
+                client.startedRoomEvents.add(key);
+                adopted.push(key.substring(prefix.length));
+            }
+        }
+
+        if (adopted.length > 0) {
+            console.log(
+                `[PartyScope] ${client.character?.name ?? '?'} adopted room progress from ` +
+                `${anchor.character?.name ?? '?'} in ${normalizedLevel}: rooms ${adopted.join(', ')}`
+            );
         }
     }
 
@@ -535,11 +684,29 @@ export class EntityHandler {
             GlobalState.refreshSessionIndexes(anchor);
         }
 
+        if (anchor) {
+            EntityHandler.adoptPartyRoomProgress(client, anchor, levelName);
+        }
+
         const newScope = getLevelScopeKey(levelName, targetInstanceId);
         if (oldScope !== newScope || oldInstanceId !== targetInstanceId) {
+            console.log(
+                `[PartyScope] ${client.character?.name ?? '?'} reason=${reason} adopting ` +
+                `${anchor ? `anchor ${anchor.character?.name ?? '?'}` : 'own'} instance: ${oldScope} -> ${newScope}`
+            );
             client.levelInstanceId = targetInstanceId;
             EntityHandler.moveClientOwnedEntitiesBetweenScopes(client, oldScope, newScope);
             GlobalState.refreshSessionIndexes(client);
+        } else if (reason === 'send_initial_level_entities') {
+            // The "scope was already correct" outcome used to be completely silent, which
+            // made it impossible to tell a working share from a failed one. Report the
+            // resolved scope on every dungeon entry instead.
+            const partyId = getPartyIdForClient(client);
+            console.log(
+                `[PartyScope] ${client.character?.name ?? '?'} reason=${reason} kept ${newScope} ` +
+                `(partyId=${partyId || 0}, partySessions=${partyId > 0 ? GlobalState.getSessionsInParty(partyId).size : 0}, ` +
+                `anchor=${anchor ? (anchor.character?.name ?? '?') : 'none'})`
+            );
         }
 
         EntityHandler.emitJcMini1PartyScopeSnapshot(client, levelName, reason);
@@ -564,10 +731,34 @@ export class EntityHandler {
         return normalized.endsWith('hard') ? normalized.slice(0, -4) : normalized;
     }
 
+    /**
+     * Which canonical hostiles this client has already bound a proxy to.
+     *
+     * Without this the matcher hands the same canonical to two different proxies: the East
+     * Wing has clusters of identical enemies (two BoneFiends ~190px apart in room 1), and
+     * both of their proxies resolved to canonical 920009 while 920008 was left unclaimed.
+     * A mis-bound proxy inherits the wrong entity's life state, which is how a dead enemy
+     * ends up reported as alive — and therefore never destroyed on the joiner's screen.
+     */
+    private static getClaimedCanonicalIds(client: Client | null | undefined): Set<number> {
+        const claimed = new Set<number>();
+        if (!client?.entityIdAliases) {
+            return claimed;
+        }
+        for (const canonicalId of client.entityIdAliases.values()) {
+            const id = Math.max(0, Math.round(Number(canonicalId) || 0));
+            if (id > 0) {
+                claimed.add(id);
+            }
+        }
+        return claimed;
+    }
+
     private static findServerAuthorityProxyCanonical(
         levelName: string | null | undefined,
         levelMap: Map<number, any> | null,
-        entity: any
+        entity: any,
+        client: Client | null = null
     ): any | null {
         if (!EntityHandler.usesServerAuthorityHostiles(levelName) || !levelMap || !entity || entity.isPlayer) {
             return null;
@@ -586,13 +777,35 @@ export class EntityHandler {
         const proxyY = Number(entity.y ?? NaN);
         const hasProxyPosition = Number.isFinite(proxyX) && Number.isFinite(proxyY);
 
-        const requireClosePosition = EntityHandler.usesCanonicalVisibleServerAuthorityHostiles(levelName) && hasProxyPosition;
+        // Closed-roster levels must also honour the distance cap. Previously it applied only
+        // in canonical-visible mode, so with that off a proxy could bind to a same-named
+        // enemy anywhere in the level — across rooms, not merely a few hundred pixels away.
+        const strictRoster = EntityHandler.rejectsUnmatchedClientHostiles(levelName);
+        const requireClosePosition =
+            (EntityHandler.usesCanonicalVisibleServerAuthorityHostiles(levelName) || strictRoster) &&
+            hasProxyPosition;
+        const claimedCanonicalIds = strictRoster
+            ? EntityHandler.getClaimedCanonicalIds(client)
+            : null;
+        const proxyLocalId = Math.max(0, Math.round(Number(entity?.id ?? 0)));
+        const alreadyBoundCanonicalId = proxyLocalId > 0
+            ? Math.max(0, Math.round(Number(client?.entityIdAliases?.get(proxyLocalId) ?? 0)))
+            : 0;
+
         for (const candidate of levelMap.values()) {
             if (!EntityHandler.isServerAuthorityHostileEntity(levelName, candidate)) {
                 continue;
             }
             if (EntityHandler.normalizeServerAuthorityProxyName(candidate.name) !== proxyName) {
                 continue;
+            }
+            if (claimedCanonicalIds) {
+                const candidateId = Math.max(0, Math.round(Number(candidate.id ?? 0)));
+                // One canonical per proxy. Re-binding the proxy that already owns it is
+                // fine; a second proxy stealing it is what produced the 920009/920009 pair.
+                if (candidateId > 0 && candidateId !== alreadyBoundCanonicalId && claimedCanonicalIds.has(candidateId)) {
+                    continue;
+                }
             }
 
             const candidateX = Number(candidate.x ?? NaN);
@@ -1015,10 +1228,38 @@ export class EntityHandler {
             return true;
         }
 
-        const existingCanonical = EntityHandler.findServerAuthorityProxyCanonical(levelName, levelMap, entity);
+        const existingCanonical = EntityHandler.findServerAuthorityProxyCanonical(levelName, levelMap, entity, client);
+        // First-sight promotion turns whatever a client reports into a canonical entity for
+        // everyone. That is the opposite of a closed roster, so it must stay off wherever
+        // the spawn table is the only source of truth — otherwise a client-invented enemy
+        // becomes real for the whole party. The two behaviours used to share one flag.
         const canonical = existingCanonical ??
-            EntityHandler.promoteFirstSightServerAuthorityHostile(client, levelName, levelMap, entity, rawEntityId);
+            (EntityHandler.rejectsUnmatchedClientHostiles(levelName)
+                ? null
+                : EntityHandler.promoteFirstSightServerAuthorityHostile(client, levelName, levelMap, entity, rawEntityId));
         if (!canonical) {
+            const strayName = EntityHandler.normalizeServerAuthorityProxyName(entity.name ?? entity.EntName) || '';
+            // Chests, dummies and other interactables arrive on the hostile team but are
+            // not enemies. Rejecting those would strip the player's loot, so only real
+            // hostiles are dropped here.
+            const isInteractable = /chest|treasure|dummy|target|objective|helper|parrot/i.test(strayName);
+            if (EntityHandler.rejectsUnmatchedClientHostiles(levelName) && !isInteractable) {
+                const strayLocalId = Math.max(0, Math.round(Number(rawEntityId || entity.id) || 0));
+                // Position is the tell: East Wing lives around x 11900-16200 / y 3200-6600.
+                // Anything at 0,0 or far outside that box is a phantom the client invented
+                // rather than something it is really rendering inside this dungeon.
+                console.warn(
+                    `[ServerAuthority] rejected unmatched client hostile ${strayName || '?'} ` +
+                    `id=${strayLocalId} room=${entity.roomId ?? '?'} ` +
+                    `pos=${Math.round(Number(entity.x ?? 0))},${Math.round(Number(entity.y ?? 0))} ` +
+                    `entState=${entity.entState ?? '?'} team=${entity.team ?? '?'} in ${levelName} ` +
+                    `for ${client.character?.name ?? '?'} — not in the canonical spawn table.`
+                );
+                if (strayLocalId > 0) {
+                    EntityHandler.destroyClientLocalEntity(client, strayLocalId, 'unmatched_client_hostile', entity);
+                }
+                return true;
+            }
             return false;
         }
 
@@ -1040,6 +1281,34 @@ export class EntityHandler {
         }
 
         const isDead = Boolean(canonical.dead) || Number(canonical.entState ?? EntityState.ACTIVE) === EntityState.DEAD;
+
+        // A player joining a run must never see enemies the party already killed.
+        // The fingerprint/tombstone paths above cannot catch this on their own: they key
+        // on `name:roomId:x/100:y/100`, but client proxies arrive with roomId 0 and a Y
+        // that has settled onto the floor (up to ~70px below the authored value), so they
+        // miss. The proximity matcher that produced `canonical` is the one that reliably
+        // works, so trust it — if the canonical entity is dead, drop the local proxy
+        // outright instead of registering it as a dead proxy and hoping the client hides
+        // it. Gated to levels where the server roster is the only source of truth.
+        if (isDead && EntityHandler.rejectsUnmatchedClientHostiles(levelName)) {
+            if (localId !== canonicalId) {
+                EntityHandler.rememberEntityAlias(client, localId, canonicalId);
+            }
+            EntityHandler.destroyDeadServerAuthorityLocalProxy(client, entity, localId);
+            console.log(
+                `[ServerAuthority] proxy ${EntityHandler.normalizeServerAuthorityProxyName(entity.name) || '?'} ` +
+                `local=${localId} -> canonical=${canonicalId} DEAD -> destroyed for ${client.character?.name ?? '?'}`
+            );
+            return true;
+        }
+        if (EntityHandler.rejectsUnmatchedClientHostiles(levelName)) {
+            console.log(
+                `[ServerAuthority] proxy ${EntityHandler.normalizeServerAuthorityProxyName(entity.name) || '?'} ` +
+                `local=${localId} -> canonical=${canonicalId} alive(hp=${Math.round(Number(canonical.hp ?? 0))}) ` +
+                `for ${client.character?.name ?? '?'}`
+            );
+        }
+
         EntityHandler.ensureServerAuthorityProxyOwner(client, canonical, localId);
         EntityHandler.registerCanonicalHostileAlias(
             client,
@@ -3787,11 +4056,32 @@ export class EntityHandler {
             EntityHandler.normalizeServerAuthorityHostileState(levelName, entityProps);
             if (EntityHandler.isServerAuthorityHostileEntity(levelName, entityProps)) {
                 noteDungeonRunEntitySeen(client, id, entityProps);
-                const canonicalDead = Boolean((entityProps as any).dead) ||
-                    Number(entityProps.entState ?? EntityState.ACTIVE) === EntityState.DEAD;
                 if (!canonicalVisibleServerAuthority) {
+                    // Legacy path: the Flash client draws these itself from the room cues
+                    // and the server only reconciles the proxies it reports back.
                     continue;
                 }
+
+                // Canonical-visible levels: the server is the only source of enemies, so
+                // it must actually send them. Previously both branches fell through to
+                // `continue`, so turning the flag on changed nothing and the level would
+                // have rendered empty. Dead hostiles are already filtered above, which is
+                // what keeps a joiner from ever seeing what the party has killed.
+                const canonicalDead = Boolean((entityProps as any).dead) ||
+                    Number(entityProps.entState ?? EntityState.ACTIVE) === EntityState.DEAD;
+                if (canonicalDead) {
+                    continue;
+                }
+                // The room boss stays client-spawned: a_Room_JCMini2_03 drives the whole
+                // encounter through its `am_Boss` cue (Defeated(), AddBuff, Skit, the intro
+                // and defeat cutscenes), so the client cue suppression deliberately skips
+                // it. Sending it from here as well would draw the boss twice.
+                if (Boolean((entityProps as any).isRoomBoss) || Boolean((entityProps as any).roomBoss)) {
+                    continue;
+                }
+                client.entities.set(id, { ...entityProps });
+                EntityHandler.rememberEntityKnown(client, levelName, entityProps);
+                EntityHandler.sendEntity(client, entityProps);
                 continue;
             }
             client.entities.set(id, { ...entityProps });

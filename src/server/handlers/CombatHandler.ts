@@ -129,6 +129,8 @@ export class CombatHandler {
     private static readonly recentTutorialBossHitPackets = new Map<string, number>();
     private static readonly SERVER_AUTHORITY_SYNC_LEVELS = new Set<string>([
         'JC_Mini1Hard',
+        'JC_Mini2',
+        'JC_Mini2Hard',
         'TutorialDungeon'
     ]);
 
